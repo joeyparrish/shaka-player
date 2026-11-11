@@ -8,6 +8,7 @@ filterDescribe('Cue layout', shaka.test.TextLayoutTests.supported, () => {
   /** @type {shaka.test.TextLayoutTests} */
   let helper;
 
+  // TODO: Increase size of these layout test screenshots for stability.
   describe('using UI', () => {
     beforeAll(async () => {
       helper = new shaka.test.DomTextLayoutTests('text-displayer-ui');
@@ -31,6 +32,7 @@ filterDescribe('Cue layout', shaka.test.TextLayoutTests.supported, () => {
   });
 
   const nativeSupported = shaka.test.NativeTextLayoutTests.supported;
+  // TODO: Increase size of these layout test screenshots for stability.
   // TODO: Measure native rendering in screenshots, rather than comparing them
   // to reference images, and enable these again.
   xfilterDescribe('using browser-native rendering', nativeSupported, () => {

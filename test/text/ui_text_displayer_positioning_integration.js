@@ -12,6 +12,7 @@
 // says which edge of which box is in the wrong place.
 //
 // See shaka.test.TextLayoutHarness for the video container they use.
+// TODO: Generalize this to both native and UI
 describe('UITextDisplayer positioning', () => {
   const TextLayoutHarness = shaka.test.TextLayoutHarness;
   const WIDTH = TextLayoutHarness.WIDTH;

@@ -10,6 +10,7 @@
 // covered by ui_text_displayer_positioning_integration.js.
 //
 // See shaka.test.TextLayoutHarness for the video container they use.
+// TODO: Generalize this to both native and UI
 describe('UITextDisplayer layout', () => {
   const TextLayoutHarness = shaka.test.TextLayoutHarness;
   const HEIGHT = TextLayoutHarness.HEIGHT;
