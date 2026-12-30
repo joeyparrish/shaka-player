@@ -790,6 +790,101 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
   }
 
   /**
+   * Enlarges a browser window as much as the screen allows, trying the W3C
+   * WebDriver commands first, then the older JSON wire protocol ones, which
+   * the "wd" client uses.  Drivers vary in which they support.
+   *
+   * @param {wd.remote} webDriverClient
+   * @param {number} width The available width of the screen.
+   * @param {number} height The available height of the screen.
+   * @return {!Promise<{resized: boolean, method: ?string,
+   *                    errors: !Array<string>}>}
+   */
+  async function maximizeWindow(webDriverClient, width, height) {
+    // The "wd" client has no methods for the W3C window commands, so these are
+    // sent through its generic call, on the same session.  Its callbacks only
+    // understand JSON wire responses, which have a "status" field, so W3C
+    // responses are checked here instead: an error has an "error" field in its
+    // value.
+    const w3cCall = (method, relPath, data) => {
+      return new Promise((resolve, reject) => {
+        webDriverClient._jsonWireCall({
+          method,
+          relPath,
+          data,
+          cb: (error, responseText) => {
+            if (error) {
+              reject(error);
+              return;
+            }
+            let response = null;
+            try {
+              response = JSON.parse(responseText);
+            } catch (parseError) {
+              reject(new Error('Unparseable response: ' + responseText));
+              return;
+            }
+            const value = response ? response.value : null;
+            if (value && value.error) {
+              reject(new Error(value.error + ': ' + value.message));
+            } else {
+              resolve(value);
+            }
+          },
+        });
+      });
+    };
+
+    // Setting an explicit size comes first, as its result is predictable.  A
+    // maximize can report success without resizing anything, for example with
+    // no window manager on Linux.
+    const haveSize = width > 0 && height > 0;
+    const attempts = [];
+    if (haveSize) {
+      attempts.push(['W3C set rect', () => w3cCall('POST', '/window/rect',
+          {x: 0, y: 0, width, height})]);
+      attempts.push(['JSON wire set size',
+        () => callWebDriver(webDriverClient, 'setWindowSize', width, height)]);
+    }
+    attempts.push(['W3C maximize',
+      () => w3cCall('POST', '/window/maximize', {})]);
+    attempts.push(['JSON wire maximize',
+      () => callWebDriver(webDriverClient, 'maximize', 'current')]);
+
+    const errors = [];
+    for (const [method, attempt] of attempts) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await attempt();
+        return {resized: true, method, errors};
+      } catch (error) {
+        errors.push(method + ': ' + (error.message || String(error)));
+      }
+    }
+    return {resized: false, method: null, errors};
+  }
+
+  /**
+   * Calls a WebDriver command that takes a callback, and returns a Promise.
+   *
+   * @param {wd.remote} webDriverClient
+   * @param {string} command The name of a method of the client.
+   * @param {...*} args The arguments of the command, before the callback.
+   * @return {!Promise<*>} The result of the command.
+   */
+  function callWebDriver(webDriverClient, command, ...args) {
+    return new Promise((resolve, reject) => {
+      webDriverClient[command](...args, (error, result) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      });
+    });
+  }
+
+  /**
    * @param {karma.Launcher.Browser.spec} spec
    * @param {wd.remote} webDriverClient A WebDriver client, an object from the
    *   "wd" package, created by "wd.remote()".
@@ -970,6 +1065,36 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
 
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify(isSupported));
+    } else if (pathname == '/screenshot/maximize') {
+      // Enlarges the browser window as much as the screen allows.  Larger
+      // windows can fit larger elements, which give more stable screenshots.
+      // Windows that can't be resized, like those of mobile and CE devices,
+      // are left as they are.
+      const params = getParams(request);
+      const browser = getBrowser(params.id);
+      const webDriverClient = getWebDriverClient(browser);
+
+      // Only desktop browsers have windows to resize.  Mobile and CE devices
+      // would only reject the commands, so they aren't sent.
+      const spec = browser ? browser.spec : null;
+      const browserName = spec ? String(spec.browserName).toLowerCase() : '';
+      const platform = spec ? String(spec.platform).toLowerCase() : '';
+      const isDesktop =
+          ['chrome', 'msedge', 'firefox', 'safari', 'opera']
+              .includes(browserName) && platform != 'android';
+
+      let result = {resized: false, method: null, errors: []};
+      if (!webDriverClient) {
+        result.errors.push('Not launched by WebDriver');
+      } else if (!isDesktop) {
+        result.errors.push('Not a desktop browser');
+      } else {
+        result = await maximizeWindow(webDriverClient,
+            parseInt(params.width, 10), parseInt(params.height, 10));
+      }
+
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify(result));
     } else if (pathname == '/screenshot/diff') {
       const params = getParams(request);
       const browser = getBrowser(params.id);

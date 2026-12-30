@@ -73,6 +73,25 @@ shaka.test.LayoutTests = class {
   }
 
   /**
+   * Asks Karma to enlarge this browser's window to the available size of the
+   * screen, via the WebDriver connection, so that larger elements fit in
+   * screenshots.  This is done once, before the tests start.
+   *
+   * @return {!Promise<shaka.test.LayoutTests.MaximizeResult>} Whether the
+   *   window was resized, how, and why the other ways failed.  Only desktop
+   *   browsers are resized.
+   */
+  static async maximizeWindow() {
+    const size = '&width=' + window.screen.availWidth +
+        '&height=' + window.screen.availHeight;
+    const buffer = await shaka.test.Util.fetch(
+        '/screenshot/maximize' + location.search + size);
+    const json = shaka.util.StringUtils.fromUTF8(buffer);
+    return /** @type {shaka.test.LayoutTests.MaximizeResult} */(
+      JSON.parse(json));
+  }
+
+  /**
    * Asks Karma to take a screenshot for us via the WebDriver connection and
    * compare it to the "official" screenshot for this test and platform.  Sets
    * an expectation that the new screenshot does not differ from the official
@@ -157,6 +176,22 @@ shaka.test.LayoutTests = class {
     element.style.padding = '0';
   }
 };
+
+/**
+ * @typedef {{
+ *   resized: boolean,
+ *   method: ?string,
+ *   errors: !Array<string>,
+ * }}
+ *
+ * @property {boolean} resized
+ *   True if the window was resized.
+ * @property {?string} method
+ *   The WebDriver command that resized it, if any.
+ * @property {!Array<string>} errors
+ *   Why the commands tried before that one failed, or why none were tried.
+ */
+shaka.test.LayoutTests.MaximizeResult;
 
 shaka.test.TextLayoutTests = class extends shaka.test.LayoutTests {
   /** @param {string} prefix */
