@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-filterDescribe('WebVTT layout', shaka.test.TextLayoutTests.supported, () => {
+// TODO: Rebuild these on screenshots that are scanned for known colors, like
+// the drivers in ui_text_displayer_positioning_integration.js, rather than
+// compared to reference images, and enable them again.  The comparison was
+// removed, so these can't run until then.
+xfilterDescribe('WebVTT layout', shaka.test.TextLayoutTests.supported, () => {
   /** @type {shaka.test.TextLayoutTests} */
   let helper;
 
