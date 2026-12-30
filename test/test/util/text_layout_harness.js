@@ -5,18 +5,33 @@
  */
 
 /**
- * Sets up UITextDisplayer in a video container for layout tests that measure
- * the DOM, and parses and displays text in it.  The container is 1280x720,
- * like a fullscreen 720p player, with the UI's styles.  There is no video
- * playing in it.
+ * Sets up UITextDisplayer in a video container for layout tests, parses and
+ * displays text in it, and measures where the text was laid out.  This one
+ * measures the DOM.  Subclasses measure screenshots instead.
+ *
+ * The container is 16:9, like a fullscreen player, with the UI's styles.
+ * There is no video playing in it.  By default it is 1280x720.  With
+ * fitToViewport, it is as large as fits in the browser's viewport instead, for
+ * screenshots, which can only capture the viewport.  The cue font and the
+ * tolerance are scaled with the container, so text wraps the same way at any
+ * size, and tests can use fractions of width and height.
  *
  * Call beforeAll(), beforeEach(), afterEach(), and afterAll() from the
  * corresponding Jasmine functions.
  */
 shaka.test.TextLayoutHarness = class {
-  constructor() {
+  /**
+   * @param {boolean=} fitToViewport
+   */
+  constructor(fitToViewport = false) {
+    /** @private {boolean} */
+    this.fitToViewport_ = fitToViewport;
+
     /** @private {HTMLLinkElement} */
     this.cssLink_ = null;
+
+    /** @private {HTMLStyleElement} */
+    this.fontStyle_ = null;
 
     /** @type {HTMLElement} */
     this.videoContainer = null;
@@ -29,6 +44,32 @@ shaka.test.TextLayoutHarness = class {
 
     /** @type {shaka.text.UITextDisplayer} */
     this.textDisplayer = null;
+
+    /**
+     * The width of the video container, in CSS pixels.  Set by beforeAll().
+     * @type {number}
+     */
+    this.width = shaka.test.TextLayoutHarness.WIDTH;
+
+    /**
+     * The height of the video container, in CSS pixels.  Set by beforeAll().
+     * @type {number}
+     */
+    this.height = shaka.test.TextLayoutHarness.HEIGHT;
+
+    /**
+     * How far a measured edge may be from where it is expected, in CSS pixels.
+     * Scaled with the container.  Set by beforeAll().
+     * @type {number}
+     */
+    this.tolerance = shaka.test.TextLayoutHarness.TOLERANCE;
+
+    /**
+     * True if the boxes this measures include their text, which tests can use
+     * to tell boxes apart.  Screenshots can't read text.
+     * @type {boolean}
+     */
+    this.measuresText = true;
   }
 
   /** @return {!Promise} */
@@ -39,6 +80,16 @@ shaka.test.TextLayoutHarness = class {
       /** @type {!HTMLLinkElement} */(document.createElement('link'));
     await shaka.test.UiUtils.setupCSS(this.cssLink_);
 
+    if (this.fitToViewport_) {
+      // The largest 16:9 area that fits in the viewport.
+      const viewportWidth = document.documentElement.clientWidth;
+      const viewportHeight = document.documentElement.clientHeight;
+      this.width = Math.floor(Math.min(viewportWidth, viewportHeight * 16 / 9));
+      this.height = Math.floor(this.width * 9 / 16);
+    }
+    const scale = this.height / TextLayoutHarness.HEIGHT;
+    this.tolerance = TextLayoutHarness.TOLERANCE * Math.max(scale, 1);
+
     // There's no actual video inside this container, but subtitles will be
     // positioned within this space.
     const videoContainer =
@@ -46,15 +97,25 @@ shaka.test.TextLayoutHarness = class {
     // Some of the styles in our CSS, such as the font, are only applied within
     // this class.
     videoContainer.classList.add('shaka-video-container');
+    videoContainer.classList.add('shaka-text-layout-test');
     videoContainer.style.position = 'fixed';
     videoContainer.style.top = '0';
     videoContainer.style.left = '0';
-    videoContainer.style.width = TextLayoutHarness.WIDTH + 'px';
-    videoContainer.style.height = TextLayoutHarness.HEIGHT + 'px';
+    videoContainer.style.width = this.width + 'px';
+    videoContainer.style.height = this.height + 'px';
     videoContainer.style.margin = '0';
     videoContainer.style.padding = '0';
     document.body.appendChild(videoContainer);
     this.videoContainer = videoContainer;
+
+    // Scale the UI's default cue font with the container, so that text wraps
+    // the same way at any size.  At 1280x720, this is the UI's own 20px.
+    this.fontStyle_ =
+      /** @type {!HTMLStyleElement} */(document.createElement('style'));
+    this.fontStyle_.textContent =
+        '.shaka-text-layout-test .shaka-text-container { font-size: ' +
+        (TextLayoutHarness.FONT_SIZE * scale) + 'px !important; }';
+    document.head.appendChild(this.fontStyle_);
 
     const video = new shaka.test.FakeVideo();
     this.video = video;
@@ -99,6 +160,8 @@ shaka.test.TextLayoutHarness = class {
   afterAll() {
     document.body.removeChild(this.videoContainer);
     this.videoContainer = null;
+    document.head.removeChild(this.fontStyle_);
+    this.fontStyle_ = null;
     document.head.removeChild(this.cssLink_);
     this.cssLink_ = null;
   }
@@ -280,7 +343,15 @@ shaka.test.TextLayoutHarness.HEIGHT = 720;
 
 /**
  * How far a measured edge may be from where it is expected, in pixels, to
- * allow for rounding and font differences between platforms.
+ * allow for rounding and font differences between platforms.  This is at the
+ * default size, and is scaled up with larger containers.
  * @const {number}
  */
 shaka.test.TextLayoutHarness.TOLERANCE = 5;
+
+/**
+ * The font size of cues at the default size, in pixels: the UI's own default
+ * font size for the text container.  It is scaled with the container.
+ * @const {number}
+ */
+shaka.test.TextLayoutHarness.FONT_SIZE = 20;
