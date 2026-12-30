@@ -37,6 +37,12 @@ describe('Text positioning', () => {
     defineTests();
   });
 
+  filterDescribe('UI, measured in screenshots',
+      shaka.test.TextLayoutTests.supported, () => {
+        useDriver(() => new shaka.test.ScreenshotTextLayoutHarness());
+        defineTests();
+      });
+
   /**
    * Sets up a driver for the tests in the enclosing describe().
    *

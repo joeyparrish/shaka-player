@@ -11,6 +11,7 @@
 const _ = require('lodash');
 const fs = require('fs');
 const glob = require('glob');
+const Jimp = require('jimp');
 const rimraf = require('rimraf');
 const util = require('karma/common/util');
 const which = require('which');
@@ -788,6 +789,49 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
   }
 
   /**
+   * Sends a W3C WebDriver command on the session of a "wd" client.
+   *
+   * The "wd" client has no methods for many W3C commands, so these are sent
+   * through its generic call.  Its callbacks only understand JSON wire
+   * responses, which have a "status" field, so W3C responses are checked here
+   * instead: an error has an "error" field in its value.
+   *
+   * @param {wd.remote} webDriverClient
+   * @param {string} method
+   * @param {string} relPath The path of the command, relative to the session.
+   * @param {Object=} data
+   * @return {!Promise<*>} The value of the response.
+   */
+  function w3cCall(webDriverClient, method, relPath, data) {
+    return new Promise((resolve, reject) => {
+      webDriverClient._jsonWireCall({
+        method,
+        relPath,
+        data,
+        cb: (error, responseText) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          let response = null;
+          try {
+            response = JSON.parse(responseText);
+          } catch (parseError) {
+            reject(new Error('Unparseable response: ' + responseText));
+            return;
+          }
+          const value = response ? response.value : null;
+          if (value && value.error) {
+            reject(new Error(value.error + ': ' + value.message));
+          } else {
+            resolve(value);
+          }
+        },
+      });
+    });
+  }
+
+  /**
    * Enlarges a browser window as much as the screen allows, trying the W3C
    * WebDriver commands first, then the older JSON wire protocol ones, which
    * the "wd" client uses.  Drivers vary in which they support.
@@ -799,39 +843,8 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
    *                    errors: !Array<string>}>}
    */
   async function maximizeWindow(webDriverClient, width, height) {
-    // The "wd" client has no methods for the W3C window commands, so these are
-    // sent through its generic call, on the same session.  Its callbacks only
-    // understand JSON wire responses, which have a "status" field, so W3C
-    // responses are checked here instead: an error has an "error" field in its
-    // value.
-    const w3cCall = (method, relPath, data) => {
-      return new Promise((resolve, reject) => {
-        webDriverClient._jsonWireCall({
-          method,
-          relPath,
-          data,
-          cb: (error, responseText) => {
-            if (error) {
-              reject(error);
-              return;
-            }
-            let response = null;
-            try {
-              response = JSON.parse(responseText);
-            } catch (parseError) {
-              reject(new Error('Unparseable response: ' + responseText));
-              return;
-            }
-            const value = response ? response.value : null;
-            if (value && value.error) {
-              reject(new Error(value.error + ': ' + value.message));
-            } else {
-              resolve(value);
-            }
-          },
-        });
-      });
-    };
+    const w3c = (method, relPath, data) =>
+      w3cCall(webDriverClient, method, relPath, data);
 
     // Setting an explicit size comes first, as its result is predictable.  A
     // maximize can report success without resizing anything, for example with
@@ -839,13 +852,13 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
     const haveSize = width > 0 && height > 0;
     const attempts = [];
     if (haveSize) {
-      attempts.push(['W3C set rect', () => w3cCall('POST', '/window/rect',
+      attempts.push(['W3C set rect', () => w3c('POST', '/window/rect',
           {x: 0, y: 0, width, height})]);
       attempts.push(['JSON wire set size',
         () => callWebDriver(webDriverClient, 'setWindowSize', width, height)]);
     }
     attempts.push(['W3C maximize',
-      () => w3cCall('POST', '/window/maximize', {})]);
+      () => w3c('POST', '/window/maximize', {})]);
     attempts.push(['JSON wire maximize',
       () => callWebDriver(webDriverClient, 'maximize', 'current')]);
 
@@ -910,6 +923,197 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
         }
       });
     });
+  }
+
+  /**
+   * Takes a screenshot of one element, with the W3C Take Element Screenshot
+   * command.  This transfers and decodes less than a screenshot of the whole
+   * viewport, and needs no cropping.
+   *
+   * @param {wd.remote} webDriverClient
+   * @param {string} selector A CSS selector for the element.
+   * @return {!Promise<!Jimp>}
+   */
+  async function takeElementScreenshot(webDriverClient, selector) {
+    const found = await w3cCall(webDriverClient, 'POST', '/element',
+        {using: 'css selector', value: selector});
+    // W3C drivers return the element under this key.  JSON wire drivers use
+    // "ELEMENT".
+    const elementId = found &&
+        (found['element-6066-11e4-a52e-4f735466cecf'] || found['ELEMENT']);
+    if (!elementId) {
+      throw new Error('Element not found: ' + JSON.stringify(found));
+    }
+    const pngBase64 = await w3cCall(
+        webDriverClient, 'GET', `/element/${elementId}/screenshot`);
+    if (typeof pngBase64 != 'string' || !pngBase64) {
+      throw new Error('No element screenshot: ' + JSON.stringify(pngBase64));
+    }
+    return Jimp.read(Buffer.from(pngBase64, 'base64'));
+  }
+
+  /**
+   * Takes a screenshot of an element, and finds the areas in it painted in a
+   * color.  Writes the screenshot to disk, for review.
+   *
+   * @param {karma.Launcher.Browser} browser
+   * @param {wd.remote} webDriverClient
+   * @param {!Object<string, string>} params
+   * @return {!Promise<!Object>}
+   */
+  async function measureScreenshot(browser, webDriverClient, params) {
+    // The rect of the element in CSS pixels, and the width of the viewport in
+    // CSS pixels, used to crop a screenshot of the viewport if a screenshot of
+    // the element can't be taken.
+    const x = parseFloat(params.x);
+    const y = parseFloat(params.y);
+    const width = parseFloat(params.width);
+    const height = parseFloat(params.height);
+    const viewportWidth = parseFloat(params.viewportWidth);
+    const color = parseInt(params.color, 16);
+    const tolerance = parseInt(params.tolerance, 10);
+
+    const errors = [];
+    let method = null;
+    let image = null;
+
+    try {
+      image = await takeElementScreenshot(webDriverClient, params.selector);
+      method = 'element';
+      // Trust it only if it has the shape of the element.  Some drivers
+      // capture something else, such as the visible part of it.
+      const expectedRatio = height / width;
+      const actualRatio = image.bitmap.height / image.bitmap.width;
+      if (Math.abs(actualRatio - expectedRatio) > 0.02 * expectedRatio) {
+        errors.push(`element: ${image.bitmap.width}x${image.bitmap.height} ` +
+            `does not have the shape of ${width}x${height}`);
+        image = null;
+        method = null;
+      }
+    } catch (error) {
+      errors.push('element: ' + (error.message || JSON.stringify(error)));
+    }
+
+    if (!image) {
+      // Crop a screenshot of the viewport.  Scale by width only: on Android,
+      // screenshots are taller than the viewport.
+      const full =
+          await Jimp.read(await getScreenshot(browser.spec, webDriverClient));
+      const viewportScale = full.bitmap.width / viewportWidth;
+      const left = Math.round(x * viewportScale);
+      const top = Math.round(y * viewportScale);
+      image = full.crop(left, top,
+          Math.min(Math.round(width * viewportScale), full.bitmap.width - left),
+          Math.min(Math.round(height * viewportScale),
+              full.bitmap.height - top));
+      method = 'viewport';
+    }
+
+    // Write the screenshot to disk early, in case a later stage fails.  These
+    // are not reference images: they are only for reviewing what the test
+    // measured.
+    const spec = browser.spec;
+    const baseFolder = `${__dirname}/test/test/assets/screenshots`;
+    let folder = `${baseFolder}/${spec.browserName}`;
+    if (spec.platform) {
+      folder += `-${spec.platform}`;
+    }
+    fs.mkdirSync(folder, {recursive: true});
+    fs.writeFileSync(`${folder}/${params.name}.png-new`,
+        await image.getBufferAsync('image/png'));
+
+    // Convert from pixels of the screenshot to CSS pixels.
+    const scale = image.bitmap.width / width;
+    const areas = findColorAreas(image, color, tolerance).map((area) => {
+      return {
+        left: area.left / scale,
+        top: area.top / scale,
+        right: (area.right + 1) / scale,
+        bottom: (area.bottom + 1) / scale,
+        pixels: area.pixels,
+      };
+    });
+
+    return {
+      method,
+      errors,
+      scale,
+      captureWidth: image.bitmap.width,
+      captureHeight: image.bitmap.height,
+      areas,
+    };
+  }
+
+  /**
+   * Finds the connected areas of an image painted in a color, within a
+   * tolerance for each channel.  Pixels that touch, including diagonally, are
+   * in the same area.
+   *
+   * @param {!Jimp} image
+   * @param {number} color The color, as a 24-bit RGB number.
+   * @param {number} tolerance
+   * @return {!Array<{left: number, top: number, right: number, bottom: number,
+   *                  pixels: number}>} The bounds of each area, inclusive, in
+   *   pixels of the image, and the number of pixels in it.
+   */
+  function findColorAreas(image, color, tolerance) {
+    const {width, height, data} = image.bitmap;
+    const r = (color >> 16) & 0xff;
+    const g = (color >> 8) & 0xff;
+    const b = color & 0xff;
+
+    // 1 for pixels in the color, then 2 once they are in an area.
+    const mask = new Uint8Array(width * height);
+    for (let i = 0; i < mask.length; i++) {
+      const offset = i * 4;
+      if (Math.abs(data[offset] - r) <= tolerance &&
+          Math.abs(data[offset + 1] - g) <= tolerance &&
+          Math.abs(data[offset + 2] - b) <= tolerance) {
+        mask[i] = 1;
+      }
+    }
+
+    // Areas of a few pixels are noise, such as antialiasing in other colors
+    // that happens to come close.
+    const minPixels = 4;
+
+    const areas = [];
+    // Each pixel is pushed at most once.
+    const stack = new Int32Array(mask.length);
+    for (let start = 0; start < mask.length; start++) {
+      if (mask[start] != 1) {
+        continue;
+      }
+      mask[start] = 2;
+      let stackSize = 0;
+      stack[stackSize++] = start;
+      const area = {left: width, top: height, right: -1, bottom: -1, pixels: 0};
+      while (stackSize > 0) {
+        const i = stack[--stackSize];
+        const px = i % width;
+        const py = (i - px) / width;
+        area.pixels++;
+        area.left = Math.min(area.left, px);
+        area.right = Math.max(area.right, px);
+        area.top = Math.min(area.top, py);
+        area.bottom = Math.max(area.bottom, py);
+        for (let ny = Math.max(py - 1, 0);
+          ny <= Math.min(py + 1, height - 1); ny++) {
+          for (let nx = Math.max(px - 1, 0);
+            nx <= Math.min(px + 1, width - 1); nx++) {
+            const n = ny * width + nx;
+            if (mask[n] == 1) {
+              mask[n] = 2;
+              stack[stackSize++] = n;
+            }
+          }
+        }
+      }
+      if (area.pixels >= minPixels) {
+        areas.push(area);
+      }
+    }
+    return areas;
   }
 
   /**
@@ -983,6 +1187,57 @@ function WebDriverScreenshotMiddlewareFactory(launcher) {
 
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify(result));
+    } else if (pathname == '/screenshot/measure') {
+      // Takes a screenshot of an element, and returns the areas in it painted
+      // in a color, in CSS pixels relative to the element.
+      const params = getParams(request);
+      const browser = getBrowser(params.id);
+      const webDriverClient = getWebDriverClient(browser);
+      if (!webDriverClient) {
+        response.writeHead(404);
+        response.end('No such browser, or no screenshot support!');
+        return;
+      }
+
+      const requiredParams = [
+        'selector', 'x', 'y', 'width', 'height', 'viewportWidth', 'color',
+        'tolerance', 'name',
+      ];
+      for (const k of requiredParams) {
+        if (!params[k]) {
+          response.writeHead(400);
+          response.end(`Screenshot param ${k} is missing!`);
+          return;
+        }
+      }
+
+      // To avoid creating an open HTTP endpoint where anyone can write to any
+      // path on the filesystem, only accept alphanumeric names (plus
+      // underscore and dash).  No colons, periods, forward slashes, or
+      // backslashes should ever be added to this regex, as any of those could
+      // be used on some platform to write outside of the screenshots folder.
+      if (!/^[a-zA-Z0-9_-]+$/.test(params.name)) {
+        response.writeHead(400);
+        response.end(`Screenshot name not valid: "${params.name}"`);
+        return;
+      }
+      if (!/^[0-9a-fA-F]{6}$/.test(params.color)) {
+        response.writeHead(400);
+        response.end(`Screenshot color not valid: "${params.color}"`);
+        return;
+      }
+
+      try {
+        const result =
+            await measureScreenshot(browser, webDriverClient, params);
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify(result));
+      } catch (error) {
+        console.error(error);
+        response.writeHead(500);
+        response.end('Screenshot error: ' +
+            (error.message || JSON.stringify(error)));
+      }
     } else {
       // Requests for paths that we don't handle are passed on to the next
       // middleware in the system.

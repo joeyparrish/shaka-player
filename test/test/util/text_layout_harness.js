@@ -139,7 +139,15 @@ shaka.test.TextLayoutHarness = class {
 
     /** @suppress {checkTypes} */
     this.textDisplayer = new shaka.text.UITextDisplayer(this.player_);
+    this.textDisplayer.configure(this.createConfig());
+    this.textDisplayer.setTextVisibility(true);
+  }
 
+  /**
+   * @return {shaka.extern.TextDisplayerConfiguration} The configuration of
+   *   the text displayer.
+   */
+  createConfig() {
     // Disable suspendRenderingWhenHidden so the tests don't depend on the
     // video container actually intersecting the viewport.  On some devices
     // (e.g. Chromecast) the IntersectionObserver reports the test container as
@@ -147,8 +155,7 @@ shaka.test.TextLayoutHarness = class {
     // cues from being rendered at all.
     const config = shaka.util.PlayerConfiguration.createDefault().textDisplayer;
     config.suspendRenderingWhenHidden = false;
-    this.textDisplayer.configure(config);
-    this.textDisplayer.setTextVisibility(true);
+    return config;
   }
 
   /** @return {!Promise} */
@@ -355,3 +362,379 @@ shaka.test.TextLayoutHarness.TOLERANCE = 5;
  * @const {number}
  */
 shaka.test.TextLayoutHarness.FONT_SIZE = 20;
+
+
+/**
+ * A driver that measures screenshots of UITextDisplayer, rather than the DOM.
+ *
+ * The text and its background are both painted in one color, so each line of
+ * text is a solid band of it.  Karma takes a screenshot of the video container
+ * through WebDriver, and finds the areas in that color.  Nothing is compared to
+ * reference images.
+ *
+ * Screenshots can't read text, or tell a box from the text in it, so the boxes
+ * this reports are the painted areas: rect and textRect are the same, and text
+ * is empty.  Lines are told apart by the gaps between their backgrounds.  The
+ * screenshots are saved with the extension .png-new in the screenshots folder,
+ * for review.
+ *
+ * Only for browsers that can take screenshots.  See
+ * shaka.test.LayoutTests.supported().
+ */
+shaka.test.ScreenshotTextLayoutHarness =
+class extends shaka.test.TextLayoutHarness {
+  constructor() {
+    super(/* fitToViewport= */ true);
+
+    this.measuresText = false;
+
+    /**
+     * The height of a line of text in the default font, measured by
+     * beforeAll().  Used for boxes with only one line, where the height of a
+     * line can't be measured from the distance between lines.
+     * @private {number}
+     */
+    this.defaultLineHeight_ = 0;
+  }
+
+  /** @override */
+  async beforeAll() {
+    const ScreenshotTextLayoutHarness = shaka.test.ScreenshotTextLayoutHarness;
+
+    await super.beforeAll();
+    const videoContainer = /** @type {!HTMLElement} */(this.videoContainer);
+    videoContainer.id = ScreenshotTextLayoutHarness.CONTAINER_ID_;
+
+    // Measure the distance between two lines of text in the default font.
+    this.beforeEach();
+    try {
+      const layout = await this.displayVtt([
+        '00:00:00.000 --> 00:00:05.000',
+        'Line one',
+        'Line two',
+      ]);
+      if (layout.boxes.length == 1 && layout.boxes[0].lineCount == 2) {
+        this.defaultLineHeight_ = layout.boxes[0].lineHeight;
+      } else {
+        console.warn('Unable to measure the default line height: ' +
+            JSON.stringify(layout));
+      }
+    } finally {
+      await this.afterEach();
+    }
+  }
+
+  /** @override */
+  createConfig() {
+    const ScreenshotTextLayoutHarness = shaka.test.ScreenshotTextLayoutHarness;
+    const config = super.createConfig();
+    config.fontColor = ScreenshotTextLayoutHarness.COLOR_;
+    config.backgroundColor = ScreenshotTextLayoutHarness.COLOR_;
+    return config;
+  }
+
+  /**
+   * Waits for the text to be laid out, and for that layout to settle, then
+   * measures a screenshot of it.
+   *
+   * @override
+   */
+  async waitForStableLayout() {
+    await super.waitForStableLayout();
+    const measurement = await this.takeScreenshot_();
+    return this.toLayout_(measurement);
+  }
+
+  /** @override */
+  findText(text) {
+    throw new Error('Screenshots can\'t find text: ' + text);
+  }
+
+  /**
+   * Asks Karma to take a screenshot of the video container and find the areas
+   * painted in the color of the text.
+   *
+   * @return {!Promise<shaka.test.ScreenshotTextLayoutHarness.Measurement>}
+   * @private
+   */
+  async takeScreenshot_() {
+    const ScreenshotTextLayoutHarness = shaka.test.ScreenshotTextLayoutHarness;
+
+    const videoContainer = /** @type {!HTMLElement} */(this.videoContainer);
+    const rect = videoContainer.getBoundingClientRect();
+    const params = {
+      selector: '#' + ScreenshotTextLayoutHarness.CONTAINER_ID_,
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+      // For cropping a screenshot of the viewport, if the driver can't take
+      // one of an element.  This is the width that has best matched those
+      // screenshots.
+      viewportWidth: window.innerWidth,
+      color: ScreenshotTextLayoutHarness.COLOR_.substr(1),
+      tolerance: ScreenshotTextLayoutHarness.COLOR_TOLERANCE_,
+      name: ScreenshotTextLayoutHarness.nextScreenshotName_(),
+    };
+
+    // The id param of this page tells Karma which browser this is.
+    let query = location.search;
+    goog.asserts.assert(query.includes('id='), 'No ID in URL!');
+    for (const key in params) {
+      query += '&' + key + '=' + encodeURIComponent(String(params[key]));
+    }
+
+    const buffer = await shaka.test.Util.fetch('/screenshot/measure' + query);
+    const json = shaka.util.StringUtils.fromUTF8(buffer);
+    const measurement =
+    /** @type {shaka.test.ScreenshotTextLayoutHarness.Measurement} */(
+        JSON.parse(json));
+
+    if (measurement.errors.length &&
+        !ScreenshotTextLayoutHarness.loggedErrors_) {
+      // Log this once, to show which way of taking screenshots works.
+      ScreenshotTextLayoutHarness.loggedErrors_ = true;
+      console.warn('Screenshots taken by ' + measurement.method + ', after: ' +
+          measurement.errors.join('; '));
+    }
+    return measurement;
+  }
+
+  /**
+   * Groups the painted areas into boxes.
+   *
+   * Each line of text is an area, separated from the next by the unpainted
+   * part of its line box.  Areas that are closer than half a line apart are
+   * lines of the same box.  That also groups cues that are stacked against
+   * each other, which can't be told apart without their text.
+   *
+   * @param {shaka.test.ScreenshotTextLayoutHarness.Measurement} measurement
+   * @return {shaka.test.TextLayoutMeasurement.Layout}
+   * @private
+   */
+  toLayout_(measurement) {
+    const ScreenshotTextLayoutHarness = shaka.test.ScreenshotTextLayoutHarness;
+
+    // Areas less than a couple of pixels across are edges of other things
+    // that came close to the color, not text.
+    const areas = measurement.areas.filter((area) => {
+      return area.right - area.left >= 2 && area.bottom - area.top >= 2;
+    });
+
+    /** @type {!Array<!Array<shaka.test.ScreenshotTextLayoutHarness.Area>>} */
+    const groups = areas.map((area) => [area]);
+    let merged = true;
+    while (merged) {
+      merged = false;
+      for (let i = 0; i < groups.length && !merged; i++) {
+        for (let j = i + 1; j < groups.length && !merged; j++) {
+          const near = groups[i].some((a) => groups[j].some((b) => {
+            return ScreenshotTextLayoutHarness.areNear_(a, b);
+          }));
+          if (near) {
+            groups[i].push(...groups[j]);
+            groups.splice(j, 1);
+            merged = true;
+          }
+        }
+      }
+    }
+
+    const boxes = groups.map((group) => this.toBox_(group));
+
+    // Sort in reading order, as boxes in the DOM mostly are.
+    boxes.sort((a, b) => {
+      if (Math.abs(a.rect.top - b.rect.top) > this.tolerance) {
+        return a.rect.top - b.rect.top;
+      }
+      return a.rect.left - b.rect.left;
+    });
+
+    return {width: this.width, height: this.height, boxes};
+  }
+
+  /**
+   * @param {!Array<shaka.test.ScreenshotTextLayoutHarness.Area>} lines The
+   *   painted areas of the lines in a box.
+   * @return {shaka.test.TextLayoutMeasurement.Box}
+   * @private
+   */
+  toBox_(lines) {
+    const left = Math.min(...lines.map((line) => line.left));
+    const top = Math.min(...lines.map((line) => line.top));
+    const right = Math.max(...lines.map((line) => line.right));
+    const bottom = Math.max(...lines.map((line) => line.bottom));
+    /** @type {shaka.test.TextLayoutMeasurement.Rect} */
+    const rect = {
+      left,
+      top,
+      right,
+      bottom,
+      width: right - left,
+      height: bottom - top,
+    };
+
+    // Lines of vertical text are taller than they are wide, and stack
+    // sideways.
+    const isVertical = lines.every((line) => {
+      return line.bottom - line.top > line.right - line.left;
+    });
+    const starts = lines.map((line) => isVertical ? line.left : line.top);
+    starts.sort((a, b) => a - b);
+
+    // The distance between the starts of the first and last lines, divided
+    // evenly, is the height of a line box, including the part of it that
+    // isn't painted.
+    let lineHeight = this.defaultLineHeight_;
+    if (starts.length > 1) {
+      lineHeight =
+          (starts[starts.length - 1] - starts[0]) / (starts.length - 1);
+    }
+
+    return {
+      text: '',
+      rect,
+      textRect: rect,
+      lineHeight,
+      lineCount: lines.length,
+    };
+  }
+
+  /**
+   * Returns true if two painted areas are closer than half the thickness of
+   * the thinner one, which is less than half a line apart.
+   *
+   * @param {shaka.test.ScreenshotTextLayoutHarness.Area} a
+   * @param {shaka.test.ScreenshotTextLayoutHarness.Area} b
+   * @return {boolean}
+   * @private
+   */
+  static areNear_(a, b) {
+    const thickness = (area) => {
+      return Math.min(area.right - area.left, area.bottom - area.top);
+    };
+    const gap = Math.min(thickness(a), thickness(b)) / 2;
+    return a.left - gap <= b.right && b.left <= a.right + gap &&
+        a.top - gap <= b.bottom && b.top <= a.bottom + gap;
+  }
+
+  /**
+   * @return {string} A name for the next screenshot, from the name of the
+   *   spec that is running.
+   * @private
+   */
+  static nextScreenshotName_() {
+    const ScreenshotTextLayoutHarness = shaka.test.ScreenshotTextLayoutHarness;
+    const specName = ScreenshotTextLayoutHarness.currentSpecName_ || 'setup';
+    const count = (ScreenshotTextLayoutHarness.screenshotCounts_.get(
+        specName) || 0) + 1;
+    ScreenshotTextLayoutHarness.screenshotCounts_.set(specName, count);
+
+    // Karma only accepts letters, digits, dashes, and underscores.
+    let name = specName.replace(/[^a-zA-Z0-9_-]+/g, '-').substr(0, 150);
+    if (count > 1) {
+      name += '-' + count;
+    }
+    return name;
+  }
+};
+
+/**
+ * @typedef {{
+ *   left: number,
+ *   top: number,
+ *   right: number,
+ *   bottom: number,
+ *   pixels: number,
+ * }}
+ *
+ * @property {number} left
+ * @property {number} top
+ * @property {number} right
+ * @property {number} bottom
+ *   The bounds of an area painted in the color, in CSS pixels, relative to
+ *   the video container.
+ * @property {number} pixels
+ *   The number of pixels of the screenshot in the area.
+ */
+shaka.test.ScreenshotTextLayoutHarness.Area;
+
+/**
+ * @typedef {{
+ *   method: string,
+ *   errors: !Array<string>,
+ *   scale: number,
+ *   captureWidth: number,
+ *   captureHeight: number,
+ *   areas: !Array<shaka.test.ScreenshotTextLayoutHarness.Area>,
+ * }}
+ *
+ * @property {string} method
+ *   How the screenshot was taken: "element", for a screenshot of the video
+ *   container, or "viewport", for one of the viewport, cropped to it.
+ * @property {!Array<string>} errors
+ *   Why the ways tried before that one failed.
+ * @property {number} scale
+ *   The number of pixels of the screenshot per CSS pixel.
+ * @property {number} captureWidth
+ * @property {number} captureHeight
+ *   The size of the screenshot, in its own pixels.
+ * @property {!Array<shaka.test.ScreenshotTextLayoutHarness.Area>} areas
+ *   The areas painted in the color.
+ */
+shaka.test.ScreenshotTextLayoutHarness.Measurement;
+
+/**
+ * The color of the text and its background.  It should appear nowhere else in
+ * the video container.
+ *
+ * @private {string}
+ * @const
+ */
+shaka.test.ScreenshotTextLayoutHarness.COLOR_ = '#ff00ff';
+
+/**
+ * How far each channel of a pixel may be from the color, out of 255, for the
+ * pixel to count as painted in it.
+ *
+ * @private {number}
+ * @const
+ */
+shaka.test.ScreenshotTextLayoutHarness.COLOR_TOLERANCE_ = 64;
+
+/**
+ * The id of the video container, which Karma uses to find it.
+ *
+ * @private {string}
+ * @const
+ */
+shaka.test.ScreenshotTextLayoutHarness.CONTAINER_ID_ = 'shaka-text-layout-test';
+
+/** @private {boolean} */
+shaka.test.ScreenshotTextLayoutHarness.loggedErrors_ = false;
+
+/**
+ * The full name of the spec that is running, for naming screenshots.
+ *
+ * @private {string}
+ */
+shaka.test.ScreenshotTextLayoutHarness.currentSpecName_ = '';
+
+/**
+ * The number of screenshots taken in each spec.
+ *
+ * @private {!Map<string, number>}
+ */
+shaka.test.ScreenshotTextLayoutHarness.screenshotCounts_ = new Map();
+
+// Jasmine has no API for the name of the spec that is running, so follow it
+// with a reporter.
+jasmine.getEnv().addReporter({
+  'specStarted': (result) => {
+    shaka.test.ScreenshotTextLayoutHarness.currentSpecName_ =
+        result['fullName'];
+  },
+  'specDone': () => {
+    shaka.test.ScreenshotTextLayoutHarness.currentSpecName_ = '';
+  },
+});
